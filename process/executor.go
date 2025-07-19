@@ -1,0 +1,311 @@
+package process
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"autotask/logging"
+)
+
+// ProcessExecutor 进程执行器
+type ProcessExecutor struct {
+	cmd        *exec.Cmd
+	ctx        context.Context
+	cancel     context.CancelFunc
+	mu         sync.RWMutex
+	running    bool
+	startTime  time.Time
+	logOutput  bool
+	logFile    *os.File
+	outputPipe io.ReadCloser
+	errorPipe  io.ReadCloser
+	wg         sync.WaitGroup
+}
+
+// NewProcessExecutor 创建新的进程执行器
+func NewProcessExecutor(command string, logOutput bool, logDir string) (*ProcessExecutor, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	executor := &ProcessExecutor{
+		ctx:       ctx,
+		cancel:    cancel,
+		logOutput: logOutput,
+	}
+
+	// 解析命令
+	if err := executor.parseCommand(command); err != nil {
+		cancel()
+		return nil, fmt.Errorf("解析命令失败: %v", err)
+	}
+
+	// 如果需要记录日志，创建日志文件
+	if logOutput && logDir != "" {
+		if err := executor.setupLogFile(logDir, command); err != nil {
+			cancel()
+			return nil, fmt.Errorf("设置日志文件失败: %v", err)
+		}
+	}
+
+	return executor, nil
+}
+
+// parseCommand 解析命令字符串
+func (pe *ProcessExecutor) parseCommand(command string) error {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return fmt.Errorf("命令不能为空")
+	}
+
+	var cmd *exec.Cmd
+
+	// 根据操作系统选择不同的命令执行方式
+	if runtime.GOOS == "windows" {
+		// Windows系统
+		if strings.Contains(command, " ") {
+			// 包含参数的命令
+			parts := strings.Fields(command)
+			if len(parts) > 1 {
+				cmd = exec.CommandContext(pe.ctx, parts[0], parts[1:]...)
+			} else {
+				cmd = exec.CommandContext(pe.ctx, parts[0])
+			}
+		} else {
+			// 单个命令或可执行文件
+			cmd = exec.CommandContext(pe.ctx, command)
+		}
+	} else {
+		// Linux/Unix系统
+		if strings.Contains(command, " ") {
+			// 使用shell执行复杂命令
+			cmd = exec.CommandContext(pe.ctx, "/bin/sh", "-c", command)
+		} else {
+			// 直接执行单个命令
+			cmd = exec.CommandContext(pe.ctx, command)
+		}
+	}
+
+	pe.cmd = cmd
+	return nil
+}
+
+// setupLogFile 设置日志文件
+func (pe *ProcessExecutor) setupLogFile(logDir, command string) error {
+	// 确保日志目录存在
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		return fmt.Errorf("创建日志目录失败: %v", err)
+	}
+
+	// 生成日志文件名
+	cmdName := filepath.Base(strings.Fields(command)[0])
+	timestamp := time.Now().Format("20060102_150405")
+	logFileName := fmt.Sprintf("%s_%s.log", cmdName, timestamp)
+	logPath := filepath.Join(logDir, logFileName)
+
+	// 创建日志文件
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return fmt.Errorf("创建日志文件失败: %v", err)
+	}
+
+	pe.logFile = logFile
+	return nil
+}
+
+// Start 启动进程
+func (pe *ProcessExecutor) Start() error {
+	pe.mu.Lock()
+	defer pe.mu.Unlock()
+
+	if pe.running {
+		return fmt.Errorf("进程已经在运行")
+	}
+
+	// 设置进程组（用于终止子进程）
+	pe.setupProcessGroup()
+
+	// 如果需要记录日志，设置输出管道
+	if pe.logOutput {
+		stdout, err := pe.cmd.StdoutPipe()
+		if err != nil {
+			return fmt.Errorf("创建stdout管道失败: %v", err)
+		}
+		pe.outputPipe = stdout
+
+		stderr, err := pe.cmd.StderrPipe()
+		if err != nil {
+			return fmt.Errorf("创建stderr管道失败: %v", err)
+		}
+		pe.errorPipe = stderr
+	}
+
+	// 启动进程
+	if err := pe.cmd.Start(); err != nil {
+		return fmt.Errorf("启动进程失败: %v", err)
+	}
+
+	pe.running = true
+	pe.startTime = time.Now()
+
+	logging.Infof("进程已启动, PID: %d, 命令: %s", pe.cmd.Process.Pid, pe.cmd.String())
+
+	// 如果需要记录日志，启动日志收集goroutine
+	if pe.logOutput {
+		pe.wg.Add(2)
+		go pe.collectOutput(pe.outputPipe, "STDOUT")
+		go pe.collectOutput(pe.errorPipe, "STDERR")
+	}
+
+	// 启动进程监控goroutine
+	pe.wg.Add(1)
+	go pe.monitor()
+
+	return nil
+}
+
+// setupProcessGroup 设置进程组 (平台特定实现在 executor_windows.go 和 executor_unix.go 中)
+
+// collectOutput 收集进程输出
+func (pe *ProcessExecutor) collectOutput(pipe io.ReadCloser, prefix string) {
+	defer pe.wg.Done()
+	defer pipe.Close()
+
+	scanner := bufio.NewScanner(pipe)
+	for scanner.Scan() {
+		line := scanner.Text()
+		timestamp := time.Now().Format("2006-01-02 15:04:05")
+		logLine := fmt.Sprintf("[%s] %s: %s\n", timestamp, prefix, line)
+
+		// 写入日志文件
+		if pe.logFile != nil {
+			pe.logFile.WriteString(logLine)
+		}
+
+		// 输出到控制台（可选）
+		logging.Debugf("进程输出 [%s]: %s", prefix, line)
+	}
+
+	if err := scanner.Err(); err != nil {
+		logging.Errorf("读取进程输出失败: %v", err)
+	}
+}
+
+// monitor 监控进程状态
+func (pe *ProcessExecutor) monitor() {
+	defer pe.wg.Done()
+
+	// 等待进程结束
+	err := pe.cmd.Wait()
+
+	pe.mu.Lock()
+	pe.running = false
+	pe.mu.Unlock()
+
+	if err != nil {
+		if pe.ctx.Err() == context.Canceled {
+			logging.Infof("进程被主动终止, PID: %d", pe.cmd.Process.Pid)
+		} else {
+			logging.Errorf("进程异常退出, PID: %d, 错误: %v", pe.cmd.Process.Pid, err)
+		}
+	} else {
+		logging.Infof("进程正常退出, PID: %d", pe.cmd.Process.Pid)
+	}
+
+	// 关闭日志文件
+	if pe.logFile != nil {
+		pe.logFile.Close()
+	}
+}
+
+// Stop 停止进程
+func (pe *ProcessExecutor) Stop() error {
+	pe.mu.Lock()
+	defer pe.mu.Unlock()
+
+	if !pe.running {
+		return nil
+	}
+
+	logging.Infof("正在停止进程, PID: %d", pe.cmd.Process.Pid)
+
+	// 取消上下文，这会终止进程
+	pe.cancel()
+
+	// 等待进程和相关goroutine结束
+	done := make(chan struct{})
+	go func() {
+		pe.wg.Wait()
+		close(done)
+	}()
+
+	// 设置超时
+	select {
+	case <-done:
+		logging.Infof("进程已停止, PID: %d", pe.cmd.Process.Pid)
+		return nil
+	case <-time.After(10 * time.Second):
+		// 超时后强制终止
+		return pe.forceKill()
+	}
+}
+
+// forceKill 强制终止进程
+func (pe *ProcessExecutor) forceKill() error {
+	if pe.cmd.Process == nil {
+		return nil
+	}
+
+	logging.Warnf("强制终止进程, PID: %d", pe.cmd.Process.Pid)
+
+	// 直接使用 Process.Kill() 方法，它是跨平台的
+	err := pe.cmd.Process.Kill()
+	if err != nil {
+		return fmt.Errorf("强制终止进程失败: %v", err)
+	}
+
+	return nil
+}
+
+// IsRunning 检查进程是否在运行
+func (pe *ProcessExecutor) IsRunning() bool {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	return pe.running
+}
+
+// GetPID 获取进程ID
+func (pe *ProcessExecutor) GetPID() int {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+
+	if pe.cmd != nil && pe.cmd.Process != nil {
+		return pe.cmd.Process.Pid
+	}
+	return 0
+}
+
+// GetStartTime 获取启动时间
+func (pe *ProcessExecutor) GetStartTime() time.Time {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	return pe.startTime
+}
+
+// GetRunDuration 获取运行时长
+func (pe *ProcessExecutor) GetRunDuration() time.Duration {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+
+	if pe.running {
+		return time.Since(pe.startTime)
+	}
+	return 0
+}
