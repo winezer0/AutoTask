@@ -8,12 +8,13 @@ import (
 
 // TaskConfig 单个任务配置
 type TaskConfig struct {
-	TaskName  string `yaml:"taskname"`   // 任务名称
-	RunCmd    string `yaml:"run_cmd"`    // 程序启动命令或启动二进制程序路径
-	StartTime string `yaml:"start_time"` // 开始时间，使用cron格式
-	EndTime   string `yaml:"end_time"`   // 停止时间，使用cron格式，可为空
-	RunTime   string `yaml:"run_time"`   // 运行时长，使用Go时间格式，可为空
-	LogNeed   bool   `yaml:"log_need"`   // 是否记录日志
+	TaskName       string   `yaml:"taskname"`        // 任务名称
+	RunCmd         string   `yaml:"run_cmd"`         // 程序启动命令或启动二进制程序路径
+	StartTime      string   `yaml:"start_time"`      // 开始时间，使用cron格式
+	EndTime        string   `yaml:"end_time"`        // 停止时间，使用cron格式，可为空
+	RunTime        string   `yaml:"run_time"`        // 运行时长，使用Go时间格式，可为空
+	LogNeed        bool     `yaml:"log_need"`        // 是否记录日志
+	ChildProcesses []string `yaml:"child_processes"` // 可能生成的子进程名列表（可选）
 }
 
 // Config 应用程序配置

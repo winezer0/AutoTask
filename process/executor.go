@@ -29,16 +29,20 @@ type ProcessExecutor struct {
 	outputPipe io.ReadCloser
 	errorPipe  io.ReadCloser
 	wg         sync.WaitGroup
+	taskID     string      // 任务ID
+	pidManager *PIDManager // PID管理器
 }
 
 // NewProcessExecutor 创建新的进程执行器
-func NewProcessExecutor(command string, logOutput bool, logDir string) (*ProcessExecutor, error) {
+func NewProcessExecutor(command string, logOutput bool, logDir string, taskID string, pidManager *PIDManager) (*ProcessExecutor, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	executor := &ProcessExecutor{
-		ctx:       ctx,
-		cancel:    cancel,
-		logOutput: logOutput,
+		ctx:        ctx,
+		cancel:     cancel,
+		logOutput:  logOutput,
+		taskID:     taskID,
+		pidManager: pidManager,
 	}
 
 	// 解析命令
@@ -157,6 +161,11 @@ func (pe *ProcessExecutor) Start() error {
 
 	logging.Infof("进程已启动, PID: %d, 命令: %s", pe.cmd.Process.Pid, pe.cmd.String())
 
+	// 记录PID到管理器
+	if pe.pidManager != nil {
+		pe.pidManager.RecordPID(pe.taskID, pe.cmd.Process.Pid)
+	}
+
 	// 如果需要记录日志，启动日志收集goroutine
 	if pe.logOutput {
 		pe.wg.Add(2)
@@ -172,6 +181,7 @@ func (pe *ProcessExecutor) Start() error {
 }
 
 // setupProcessGroup 设置进程组 (平台特定实现在 executor_windows.go 和 executor_unix.go 中)
+// forceKillWindows Windows特定的强制终止方法 (在 executor_windows.go 中实现)
 
 // collectOutput 收集进程输出
 func (pe *ProcessExecutor) collectOutput(pipe io.ReadCloser, prefix string) {
@@ -207,16 +217,22 @@ func (pe *ProcessExecutor) monitor() {
 
 	pe.mu.Lock()
 	pe.running = false
+	pid := pe.cmd.Process.Pid
 	pe.mu.Unlock()
+
+	// 标记主进程已退出（但保留记录以便子进程监控）
+	if pe.pidManager != nil {
+		pe.pidManager.MarkMainProcessExited(pe.taskID)
+	}
 
 	if err != nil {
 		if pe.ctx.Err() == context.Canceled {
-			logging.Infof("进程被主动终止, PID: %d", pe.cmd.Process.Pid)
+			logging.Infof("进程被主动终止, PID: %d", pid)
 		} else {
-			logging.Errorf("进程异常退出, PID: %d, 错误: %v", pe.cmd.Process.Pid, err)
+			logging.Errorf("进程异常退出, PID: %d, 错误: %v", pid, err)
 		}
 	} else {
-		logging.Infof("进程正常退出, PID: %d", pe.cmd.Process.Pid)
+		logging.Infof("进程正常退出, PID: %d", pid)
 	}
 
 	// 关闭日志文件
@@ -234,7 +250,19 @@ func (pe *ProcessExecutor) Stop() error {
 		return nil
 	}
 
+	if pe.cmd.Process == nil {
+		pe.running = false
+		return nil
+	}
+
 	logging.Infof("正在停止进程, PID: %d", pe.cmd.Process.Pid)
+
+	// 检查进程是否已经结束
+	if pe.cmd.ProcessState != nil && pe.cmd.ProcessState.Exited() {
+		logging.Infof("进程已经退出, PID: %d", pe.cmd.Process.Pid)
+		pe.running = false
+		return nil
+	}
 
 	// 取消上下文，这会终止进程
 	pe.cancel()
@@ -246,14 +274,41 @@ func (pe *ProcessExecutor) Stop() error {
 		close(done)
 	}()
 
-	// 设置超时
+	// 设置超时（减少到5秒）
 	select {
 	case <-done:
 		logging.Infof("进程已停止, PID: %d", pe.cmd.Process.Pid)
+		pe.running = false
 		return nil
-	case <-time.After(10 * time.Second):
+	case <-time.After(5 * time.Second):
 		// 超时后强制终止
-		return pe.forceKill()
+		logging.Warnf("进程停止超时，尝试强制终止, PID: %d", pe.cmd.Process.Pid)
+		err := pe.forceKill()
+		pe.running = false
+
+		// 如果标准方法失败，使用PID管理器强制杀死
+		if err != nil && pe.pidManager != nil {
+			pid := pe.cmd.Process.Pid
+			logging.Warnf("标准方法失败，使用PID管理器强制杀死进程: PID=%d", pid)
+			if killErr := pe.pidManager.ForceKillPID(pe.taskID, pid); killErr != nil {
+				logging.Errorf("PID管理器也无法杀死进程: PID=%d, 错误=%v", pid, killErr)
+				return fmt.Errorf("进程无法终止: 标准方法错误=%v, PID管理器错误=%v", err, killErr)
+			}
+			logging.Infof("PID管理器成功杀死进程: PID=%d", pid)
+			return nil // PID管理器成功，返回nil
+		}
+
+		// 即使标准方法成功，也要验证进程是否真的被杀死了
+		if err == nil && pe.pidManager != nil {
+			pid := pe.cmd.Process.Pid
+			logging.Debugf("标准方法成功，验证进程是否真的被杀死: PID=%d", pid)
+			if verifyErr := pe.pidManager.VerifyProcessKilled(pe.taskID, pid); verifyErr != nil {
+				logging.Errorf("进程验证失败: PID=%d, 错误=%v", pid, verifyErr)
+				return verifyErr
+			}
+		}
+
+		return err
 	}
 }
 
@@ -265,9 +320,27 @@ func (pe *ProcessExecutor) forceKill() error {
 
 	logging.Warnf("强制终止进程, PID: %d", pe.cmd.Process.Pid)
 
-	// 直接使用 Process.Kill() 方法，它是跨平台的
+	// 检查进程是否还存在
+	if pe.cmd.ProcessState != nil && pe.cmd.ProcessState.Exited() {
+		logging.Infof("进程已经退出, PID: %d", pe.cmd.Process.Pid)
+		return nil
+	}
+
+	// 在Windows上使用特殊的终止方法
+	if runtime.GOOS == "windows" {
+		return pe.forceKillWindows()
+	}
+
+	// 其他平台使用标准方法
 	err := pe.cmd.Process.Kill()
 	if err != nil {
+		// 如果进程已经不存在，不认为是错误
+		if strings.Contains(err.Error(), "process already finished") ||
+			strings.Contains(err.Error(), "invalid argument") ||
+			strings.Contains(err.Error(), "no such process") {
+			logging.Infof("进程已经结束, PID: %d", pe.cmd.Process.Pid)
+			return nil
+		}
 		return fmt.Errorf("强制终止进程失败: %v", err)
 	}
 

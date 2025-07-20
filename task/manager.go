@@ -3,6 +3,9 @@ package task
 import (
 	"context"
 	"fmt"
+	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -107,7 +110,14 @@ func (tm *TaskManager) addTaskToScheduler(task *Task) error {
 		task.Config.EndTime,
 		runDuration,
 		func() error { return task.Start() },
-		func() error { return task.Stop() },
+		func() error {
+			// 先强制停止所有相关进程（包括子进程），不管主进程是否存在
+			if err := tm.forceStopAllTaskProcesses(task); err != nil {
+				logging.Errorf("强制停止任务所有进程失败: %v", err)
+			}
+			// 再更新任务状态
+			return task.Stop()
+		},
 	)
 }
 
@@ -125,6 +135,9 @@ func (tm *TaskManager) startTaskProcess(task *Task) error {
 			task.SetPID(pid)
 		}
 	}
+
+	// 启动孤儿进程扫描
+	tm.scanAndRecordOrphanProcesses(task)
 
 	return nil
 }
@@ -385,4 +398,207 @@ func (tm *TaskManager) IsRunning() bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	return tm.running
+}
+
+// forceStopAllTaskProcesses 强制停止任务的所有进程（包括子进程），不管主进程是否存在
+func (tm *TaskManager) forceStopAllTaskProcesses(task *Task) error {
+	logging.Infof("强制停止任务所有进程: %s", task.Config.TaskName)
+
+	// 方法1: 尝试通过进程管理器停止（如果主进程还存在）
+	if err := tm.processManager.StopProcess(task.ID); err != nil {
+		logging.Debugf("通过进程管理器停止失败（主进程可能已退出）: %v", err)
+	}
+
+	// 方法2: 直接通过PID管理器强制杀死所有相关进程
+	if err := tm.processManager.GetPIDManager().ForceKillAllTaskProcesses(task.ID); err != nil {
+		logging.Warnf("强制杀死任务进程失败: %v", err)
+	}
+
+	// 方法3: 查找并杀死所有可能的孤儿子进程
+	if err := tm.killOrphanChildProcesses(task); err != nil {
+		logging.Warnf("杀死孤儿子进程失败: %v", err)
+	}
+
+	return nil
+}
+
+// killOrphanChildProcesses 查找并杀死所有可能的孤儿子进程
+func (tm *TaskManager) killOrphanChildProcesses(task *Task) error {
+	logging.Debugf("查找并杀死孤儿子进程: %s", task.Config.TaskName)
+
+	var allOrphanPIDs []int
+
+	// 方法1: 获取记录的孤儿进程
+	recordedOrphans := tm.processManager.GetPIDManager().GetOrphanProcesses(task.ID)
+	if len(recordedOrphans) > 0 {
+		logging.Infof("发现记录的孤儿进程: %v", recordedOrphans)
+		allOrphanPIDs = append(allOrphanPIDs, recordedOrphans...)
+	}
+
+	// 方法2: 实时查找孤儿进程
+	realtimeOrphans, err := tm.findOrphanProcessesByTask(task)
+	if err != nil {
+		logging.Warnf("实时查找孤儿进程失败: %v", err)
+	} else if len(realtimeOrphans) > 0 {
+		logging.Infof("发现实时孤儿进程: %v", realtimeOrphans)
+		allOrphanPIDs = append(allOrphanPIDs, realtimeOrphans...)
+	}
+
+	// 去重
+	allOrphanPIDs = tm.removeDuplicatePIDs(allOrphanPIDs)
+
+	if len(allOrphanPIDs) == 0 {
+		logging.Debugf("没有发现孤儿子进程")
+		return nil
+	}
+
+	logging.Infof("总共发现%d个孤儿子进程: %v", len(allOrphanPIDs), allOrphanPIDs)
+
+	// 杀死所有孤儿进程
+	killedCount := 0
+	for _, pid := range allOrphanPIDs {
+		if err := tm.processManager.GetPIDManager().ForceKillPID(task.ID, pid); err != nil {
+			logging.Warnf("杀死孤儿进程失败: PID=%d, 错误=%v", pid, err)
+		} else {
+			killedCount++
+			logging.Infof("成功杀死孤儿进程: PID=%d", pid)
+		}
+	}
+
+	// 清理孤儿进程记录
+	tm.processManager.GetPIDManager().ClearOrphanProcesses(task.ID)
+
+	logging.Infof("孤儿进程清理完成: 成功杀死=%d, 总计=%d", killedCount, len(allOrphanPIDs))
+	return nil
+}
+
+// removeDuplicatePIDs 去除重复的PID
+func (tm *TaskManager) removeDuplicatePIDs(pids []int) []int {
+	seen := make(map[int]bool)
+	result := []int{}
+
+	for _, pid := range pids {
+		if !seen[pid] {
+			seen[pid] = true
+			result = append(result, pid)
+		}
+	}
+
+	return result
+}
+
+// findOrphanProcessesByTask 根据任务查找所有孤儿子进程
+func (tm *TaskManager) findOrphanProcessesByTask(task *Task) ([]int, error) {
+	var orphanPIDs []int
+
+	// 检查任务配置中是否指定了子进程名列表
+	if len(task.Config.ChildProcesses) == 0 {
+		logging.Debugf("任务%s没有配置子进程名列表", task.Config.TaskName)
+		return orphanPIDs, nil
+	}
+
+	logging.Debugf("查找孤儿进程: 任务=%s, 配置的子进程名=%v", task.Config.TaskName, task.Config.ChildProcesses)
+
+	// 查找所有匹配的进程
+	for _, childProcessName := range task.Config.ChildProcesses {
+		pids, err := tm.findProcessesByName(childProcessName)
+		if err != nil {
+			logging.Warnf("查找进程%s失败: %v", childProcessName, err)
+			continue
+		}
+		if len(pids) > 0 {
+			logging.Infof("发现%d个%s进程: %v", len(pids), childProcessName, pids)
+			orphanPIDs = append(orphanPIDs, pids...)
+		}
+	}
+
+	return orphanPIDs, nil
+}
+
+// findProcessesByName 通过进程名查找进程
+func (tm *TaskManager) findProcessesByName(processPattern string) ([]int, error) {
+	var pids []int
+
+	// 使用tasklist命令查找匹配的进程
+	cmd := exec.Command("tasklist", "/FO", "CSV", "/NH")
+	output, err := cmd.Output()
+	if err != nil {
+		return pids, fmt.Errorf("执行tasklist命令失败: %v", err)
+	}
+
+	lines := strings.Split(string(output), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+
+		// 解析CSV格式的输出: "ProcessName.exe","PID","Console","1","Memory"
+		fields := strings.Split(line, ",")
+		if len(fields) >= 2 {
+			processName := strings.Trim(fields[0], "\"")
+			lowerProcessName := strings.ToLower(processName)
+
+			// 检查是否匹配模式
+			if strings.Contains(lowerProcessName, strings.ToLower(processPattern)) {
+				pidStr := strings.Trim(fields[1], "\"")
+				if pid, err := strconv.Atoi(pidStr); err == nil {
+					pids = append(pids, pid)
+				}
+			}
+		}
+	}
+
+	return pids, nil
+}
+
+// scanAndRecordOrphanProcesses 扫描并记录孤儿进程
+func (tm *TaskManager) scanAndRecordOrphanProcesses(task *Task) {
+	if len(task.Config.ChildProcesses) == 0 {
+		return
+	}
+
+	logging.Debugf("扫描孤儿进程: 任务=%s, 子进程名=%v", task.Config.TaskName, task.Config.ChildProcesses)
+
+	// 启动后台goroutine持续扫描孤儿进程
+	go func() {
+		ticker := time.NewTicker(2 * time.Second) // 每2秒扫描一次
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				// 检查任务是否还在运行
+				if !tm.isTaskRunning(task.ID) {
+					logging.Debugf("任务%s已停止，停止孤儿进程扫描", task.Config.TaskName)
+					return
+				}
+
+				// 扫描孤儿进程
+				for _, childProcessName := range task.Config.ChildProcesses {
+					pids, err := tm.findProcessesByName(childProcessName)
+					if err != nil {
+						continue
+					}
+
+					// 将找到的进程添加到孤儿进程列表
+					for _, pid := range pids {
+						tm.processManager.GetPIDManager().AddOrphanProcess(task.ID, pid)
+					}
+				}
+			}
+		}
+	}()
+}
+
+// isTaskRunning 检查任务是否正在运行
+func (tm *TaskManager) isTaskRunning(taskID string) bool {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+
+	if task, exists := tm.tasks[taskID]; exists {
+		return task.IsRunning()
+	}
+
+	return false
 }
