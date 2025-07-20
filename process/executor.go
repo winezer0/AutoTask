@@ -46,6 +46,24 @@ func NewProcessExecutorWithLauncher(command string, logOutput bool, logDir strin
 	return NewProcessExecutorWithLauncherAndChildren(command, logOutput, logDir, taskID, pidManager, isLauncher, nil)
 }
 
+// NewEmptyProcessExecutor 创建空的进程执行器（用于定时清理子进程）
+func NewEmptyProcessExecutor(taskID string, pidManager *PIDManager, childProcessNames []string) *ProcessExecutor {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	return &ProcessExecutor{
+		ctx:               ctx,
+		cancel:            cancel,
+		logOutput:         false,
+		taskID:            taskID,
+		pidManager:        pidManager,
+		simpleManager:     NewSimpleProcessManager(),
+		isLauncher:        true, // 空命令任务总是作为启动器处理
+		childProcessNames: childProcessNames,
+		running:           false, // 空命令任务不运行实际进程
+		startTime:         time.Now(),
+	}
+}
+
 // NewProcessExecutorWithLauncherAndChildren 创建新的进程执行器（带启动器标记和子进程名）
 func NewProcessExecutorWithLauncherAndChildren(command string, logOutput bool, logDir string, taskID string, pidManager *PIDManager, isLauncher bool, childProcessNames []string) (*ProcessExecutor, error) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -147,6 +165,14 @@ func (pe *ProcessExecutor) Start() error {
 
 	if pe.running {
 		return fmt.Errorf("进程已经在运行")
+	}
+
+	// 如果是空命令任务，直接标记为运行状态
+	if pe.cmd == nil && len(pe.childProcessNames) > 0 {
+		pe.running = true
+		pe.startTime = time.Now()
+		logging.Infof("空命令任务已启动: %s，将定时清理子进程: %v", pe.taskID, pe.childProcessNames)
+		return nil
 	}
 
 	// 设置进程组（用于终止子进程）
@@ -270,6 +296,16 @@ func (pe *ProcessExecutor) Stop() error {
 	defer pe.mu.Unlock()
 
 	if !pe.running {
+		return nil
+	}
+
+	// 如果是空命令任务，直接清理子进程
+	if pe.cmd == nil && len(pe.childProcessNames) > 0 {
+		logging.Infof("停止空命令任务，清理子进程: %s", pe.taskID)
+		if err := pe.simpleManager.KillProcess(pe.taskID, pe.childProcessNames); err != nil {
+			logging.Errorf("清理子进程失败: %v", err)
+		}
+		pe.running = false
 		return nil
 	}
 

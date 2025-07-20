@@ -50,6 +50,14 @@ func (pm *ProcessManager) StartProcessWithLauncherAndChildren(taskID, command st
 		delete(pm.processes, taskID)
 	}
 
+	// 如果命令为空，创建一个虚拟执行器用于管理子进程清理
+	if command == "" {
+		executor := NewEmptyProcessExecutor(taskID, pm.pidManager, childProcessNames)
+		pm.processes[taskID] = executor
+		logging.Infof("任务 %s 创建为空命令任务，将定时清理子进程: %v", taskID, childProcessNames)
+		return nil
+	}
+
 	// 创建新的进程执行器
 	executor, err := NewProcessExecutorWithLauncherAndChildren(command, logOutput, pm.logDir, taskID, pm.pidManager, isLauncher, childProcessNames)
 	if err != nil {

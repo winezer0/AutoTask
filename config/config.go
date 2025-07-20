@@ -37,8 +37,15 @@ func (tc *TaskConfig) Validate() error {
 		return fmt.Errorf("任务名称不能为空")
 	}
 
+	// 如果run_cmd为空，必须指定child_processes用于清理
 	if tc.RunCmd == "" {
-		return fmt.Errorf("任务 %s: 运行命令不能为空", tc.TaskName)
+		if len(tc.ChildProcesses) == 0 {
+			return fmt.Errorf("任务 %s: 当run_cmd为空时，必须指定child_processes用于清理", tc.TaskName)
+		}
+		// 空命令任务必须标记为启动器类型（用于清理子进程）
+		if !tc.IsLauncherProcess() {
+			return fmt.Errorf("任务 %s: 当run_cmd为空时，必须设置is_launcher为true", tc.TaskName)
+		}
 	}
 
 	if tc.StartTime == "" {

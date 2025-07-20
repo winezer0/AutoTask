@@ -1,0 +1,30 @@
+tasks:
+  # 空命令任务 - 定时清理计算器进程
+  - taskname: "Clean Calculator Processes"
+    run_cmd: ""  # 空命令
+    start_time: "*/30 * * * * *"  # 每30秒执行一次
+    end_time: ""
+    run_time: "2s"  # 运行2秒（实际上是清理时间）
+    log_need: true
+    is_launcher: true  # 必须设置为true
+    child_processes: ["calculatorapp", "calculator"]  # 要清理的进程名
+
+  # 普通任务 - 启动计算器（用于测试清理）
+  - taskname: "Start Calculator"
+    run_cmd: "C:\\Windows\\System32\\calc.exe"
+    start_time: "*/20 * * * * *"  # 每20秒启动一次
+    end_time: ""
+    run_time: "15s"  # 运行15秒
+    log_need: true
+    is_launcher: true
+    child_processes: ["calculatorapp", "calculator"]
+
+  # 空命令任务 - 定时清理记事本进程
+  - taskname: "Clean Notepad Processes"
+    run_cmd: ""  # 空命令
+    start_time: "*/45 * * * * *"  # 每45秒执行一次
+    end_time: ""
+    run_time: "1s"  # 运行1秒
+    log_need: true
+    is_launcher: true  # 必须设置为true
+    child_processes: ["notepad"]  # 要清理的进程名
