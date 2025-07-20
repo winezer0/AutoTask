@@ -18,31 +18,47 @@ import (
 
 // ProcessExecutor 进程执行器
 type ProcessExecutor struct {
-	cmd        *exec.Cmd
-	ctx        context.Context
-	cancel     context.CancelFunc
-	mu         sync.RWMutex
-	running    bool
-	startTime  time.Time
-	logOutput  bool
-	logFile    *os.File
-	outputPipe io.ReadCloser
-	errorPipe  io.ReadCloser
-	wg         sync.WaitGroup
-	taskID     string      // 任务ID
-	pidManager *PIDManager // PID管理器
+	cmd               *exec.Cmd
+	ctx               context.Context
+	cancel            context.CancelFunc
+	mu                sync.RWMutex
+	running           bool
+	startTime         time.Time
+	logOutput         bool
+	logFile           *os.File
+	outputPipe        io.ReadCloser
+	errorPipe         io.ReadCloser
+	wg                sync.WaitGroup
+	taskID            string                // 任务ID
+	pidManager        *PIDManager           // PID管理器（保留兼容性）
+	simpleManager     *SimpleProcessManager // 简化的进程管理器
+	isLauncher        bool                  // 是否为启动器进程
+	childProcessNames []string              // 子进程名列表
 }
 
 // NewProcessExecutor 创建新的进程执行器
 func NewProcessExecutor(command string, logOutput bool, logDir string, taskID string, pidManager *PIDManager) (*ProcessExecutor, error) {
+	return NewProcessExecutorWithLauncher(command, logOutput, logDir, taskID, pidManager, false)
+}
+
+// NewProcessExecutorWithLauncher 创建新的进程执行器（带启动器标记）
+func NewProcessExecutorWithLauncher(command string, logOutput bool, logDir string, taskID string, pidManager *PIDManager, isLauncher bool) (*ProcessExecutor, error) {
+	return NewProcessExecutorWithLauncherAndChildren(command, logOutput, logDir, taskID, pidManager, isLauncher, nil)
+}
+
+// NewProcessExecutorWithLauncherAndChildren 创建新的进程执行器（带启动器标记和子进程名）
+func NewProcessExecutorWithLauncherAndChildren(command string, logOutput bool, logDir string, taskID string, pidManager *PIDManager, isLauncher bool, childProcessNames []string) (*ProcessExecutor, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	executor := &ProcessExecutor{
-		ctx:        ctx,
-		cancel:     cancel,
-		logOutput:  logOutput,
-		taskID:     taskID,
-		pidManager: pidManager,
+		ctx:               ctx,
+		cancel:            cancel,
+		logOutput:         logOutput,
+		taskID:            taskID,
+		pidManager:        pidManager,
+		simpleManager:     NewSimpleProcessManager(),
+		isLauncher:        isLauncher,
+		childProcessNames: childProcessNames,
 	}
 
 	// 解析命令
@@ -163,8 +179,15 @@ func (pe *ProcessExecutor) Start() error {
 
 	// 记录PID到管理器
 	if pe.pidManager != nil {
-		pe.pidManager.RecordPID(pe.taskID, pe.cmd.Process.Pid)
+		pe.pidManager.RecordPIDWithConfig(pe.taskID, pe.cmd.Process.Pid, pe.isLauncher)
 	}
+
+	// 记录到简化管理器
+	processName := "unknown"
+	if pe.cmd != nil && pe.cmd.Path != "" {
+		processName = filepath.Base(pe.cmd.Path)
+	}
+	pe.simpleManager.RecordProcess(pe.taskID, pe.cmd.Process.Pid, processName, pe.isLauncher)
 
 	// 如果需要记录日志，启动日志收集goroutine
 	if pe.logOutput {
@@ -281,34 +304,22 @@ func (pe *ProcessExecutor) Stop() error {
 		pe.running = false
 		return nil
 	case <-time.After(5 * time.Second):
-		// 超时后强制终止
-		logging.Warnf("进程停止超时，尝试强制终止, PID: %d", pe.cmd.Process.Pid)
-		err := pe.forceKill()
+		// 超时后使用简化管理器强制终止
+		logging.Warnf("进程停止超时，使用简化管理器强制终止, PID: %d", pe.cmd.Process.Pid)
 		pe.running = false
 
-		// 如果标准方法失败，使用PID管理器强制杀死
-		if err != nil && pe.pidManager != nil {
-			pid := pe.cmd.Process.Pid
-			logging.Warnf("标准方法失败，使用PID管理器强制杀死进程: PID=%d", pid)
-			if killErr := pe.pidManager.ForceKillPID(pe.taskID, pid); killErr != nil {
-				logging.Errorf("PID管理器也无法杀死进程: PID=%d, 错误=%v", pid, killErr)
-				return fmt.Errorf("进程无法终止: 标准方法错误=%v, PID管理器错误=%v", err, killErr)
-			}
-			logging.Infof("PID管理器成功杀死进程: PID=%d", pid)
-			return nil // PID管理器成功，返回nil
-		}
+		// 使用简化的进程管理器杀死进程
+		if err := pe.simpleManager.KillProcess(pe.taskID, pe.childProcessNames); err != nil {
+			logging.Errorf("简化管理器杀死进程失败: %v", err)
 
-		// 即使标准方法成功，也要验证进程是否真的被杀死了
-		if err == nil && pe.pidManager != nil {
-			pid := pe.cmd.Process.Pid
-			logging.Debugf("标准方法成功，验证进程是否真的被杀死: PID=%d", pid)
-			if verifyErr := pe.pidManager.VerifyProcessKilled(pe.taskID, pid); verifyErr != nil {
-				logging.Errorf("进程验证失败: PID=%d, 错误=%v", pid, verifyErr)
-				return verifyErr
+			// 回退到原有方法
+			if forceErr := pe.forceKill(); forceErr != nil {
+				logging.Errorf("回退方法也失败: %v", forceErr)
+				return fmt.Errorf("进程无法终止: 简化管理器错误=%v, 回退方法错误=%v", err, forceErr)
 			}
 		}
 
-		return err
+		return nil
 	}
 }
 

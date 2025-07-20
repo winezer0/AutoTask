@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
@@ -110,28 +111,48 @@ func main() {
 		logging.Fatalf("启动任务管理器失败: %v", err)
 	}
 
+	// 创建context用于优雅关闭
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	// 设置信号处理
-	setupSignalHandler(taskManager)
+	setupSignalHandler(cancel)
 
 	// 如果是守护进程模式，持续运行
 	if opts.DaemonMode {
 		logging.Info("以守护进程模式运行")
-		runDaemon(taskManager)
+		runDaemon(ctx, taskManager)
 	} else {
 		logging.Info("以交互模式运行，按 Ctrl+C 退出")
-		runInteractive(taskManager)
+		runInteractive(ctx, taskManager)
 	}
 
-	// 停止任务管理器
-	if err := taskManager.Stop(); err != nil {
-		logging.Errorf("停止任务管理器失败: %v", err)
+	// 停止任务管理器（带超时）
+	logging.Info("正在停止任务管理器...")
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stopCancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- taskManager.Stop()
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			logging.Errorf("停止任务管理器失败: %v", err)
+		} else {
+			logging.Info("任务管理器已成功停止")
+		}
+	case <-stopCtx.Done():
+		logging.Warnf("停止任务管理器超时，强制退出")
 	}
 
 	logging.Info("程序已退出")
 }
 
 // setupSignalHandler 设置信号处理
-func setupSignalHandler(taskManager *task.TaskManager) {
+func setupSignalHandler(cancel context.CancelFunc) {
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 
@@ -139,23 +160,22 @@ func setupSignalHandler(taskManager *task.TaskManager) {
 		sig := <-c
 		logging.Infof("收到信号: %v，正在关闭程序...", sig)
 
-		// 停止任务管理器
-		if err := taskManager.Stop(); err != nil {
-			logging.Errorf("停止任务管理器失败: %v", err)
-		}
-
-		os.Exit(0)
+		// 取消context，触发优雅关闭
+		cancel()
 	}()
 }
 
 // runDaemon 守护进程模式运行
-func runDaemon(taskManager *task.TaskManager) {
+func runDaemon(ctx context.Context, taskManager *task.TaskManager) {
 	// 定期输出状态信息
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 
 	for {
 		select {
+		case <-ctx.Done():
+			logging.Info("收到关闭信号，守护进程正在退出...")
+			return
 		case <-ticker.C:
 			counts := taskManager.GetTaskCount()
 			logging.Infof("任务状态统计 - 总计: %d, 运行中: %d, 空闲: %d, 已停止: %d, 错误: %d",
@@ -165,7 +185,7 @@ func runDaemon(taskManager *task.TaskManager) {
 }
 
 // runInteractive 交互模式运行
-func runInteractive(taskManager *task.TaskManager) {
+func runInteractive(ctx context.Context, taskManager *task.TaskManager) {
 	// 定期显示状态信息
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -176,6 +196,9 @@ func runInteractive(taskManager *task.TaskManager) {
 
 	for {
 		select {
+		case <-ctx.Done():
+			fmt.Println("\n收到关闭信号，程序正在退出...")
+			return
 		case <-ticker.C:
 			showTaskStatus(taskManager)
 		}

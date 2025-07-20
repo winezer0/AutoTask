@@ -9,6 +9,7 @@ tasks:
     run_time: "5s"             # Run for 5 seconds then stop
     end_time: ""               # No end time set
     log_need: true
+    is_launcher: false         # Not a launcher process (optional, default: false)
 
   # Example Task 2: Ping Google every 2 hours, stop at 30 minutes past (5-field format)
   - taskname: "Example Task 2 - Hour Level"
@@ -25,6 +26,7 @@ tasks:
     run_time: "2s"                # Run for 2 seconds
     end_time: ""
     log_need: true
+    is_launcher: false            # Not a launcher process
 
   # Example Task 4: Run at specific second (6-field format)
   - taskname: "Example Task 4 - Specific Second"
@@ -33,6 +35,24 @@ tasks:
     run_time: "5s"
     end_time: ""
     log_need: true
+    is_launcher: false            # Not a launcher process
+
+  # Example Task 5: Launcher process example (Windows Calculator)
+  - taskname: "Example Task 5 - Launcher Process"
+    run_cmd: "calc.exe"
+    start_time: "*/30 * * * * *"  # Every 30 seconds (6-field format)
+    run_time: "10s"               # Run for 10 seconds
+    end_time: ""
+    log_need: true
+    is_launcher: true             # IMPORTANT: Set to true for launcher processes (starts child processes then exits)
+    child_processes: ["calculatorapp", "calculator"]  # REQUIRED for launcher processes: child process names to kill
+
+# Configuration Notes:
+# - is_launcher: Set to true if the process starts other processes and then exits immediately
+#   * For launcher processes: Only child processes (specified in child_processes) will be killed
+#   * For normal processes: The main PID will be killed directly
+# - child_processes: Required when is_launcher=true, list the expected child process names
+# - If unsure whether a process is a launcher, set is_launcher=false (safer default)
 
 # Cron Expression Format:
 #

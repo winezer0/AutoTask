@@ -125,7 +125,14 @@ func (tm *TaskManager) addTaskToScheduler(task *Task) error {
 func (tm *TaskManager) startTaskProcess(task *Task) error {
 	logging.Infof("启动任务进程: %s", task.Config.TaskName)
 
-	if err := tm.processManager.StartProcess(task.ID, task.Config.RunCmd, task.Config.LogNeed); err != nil {
+	// 使用配置中的启动器标记和子进程名
+	if err := tm.processManager.StartProcessWithLauncherAndChildren(
+		task.ID,
+		task.Config.RunCmd,
+		task.Config.LogNeed,
+		task.Config.IsLauncherProcess(),
+		task.Config.ChildProcesses,
+	); err != nil {
 		return fmt.Errorf("启动进程失败: %v", err)
 	}
 
@@ -136,8 +143,8 @@ func (tm *TaskManager) startTaskProcess(task *Task) error {
 		}
 	}
 
-	// 启动孤儿进程扫描
-	tm.scanAndRecordOrphanProcesses(task)
+	// 简化版本：不再需要复杂的孤儿进程扫描
+	logging.Debugf("任务进程启动完成: %s", task.Config.TaskName)
 
 	return nil
 }

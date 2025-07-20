@@ -28,6 +28,16 @@ func NewProcessManager(logDir string) *ProcessManager {
 
 // StartProcess 启动进程
 func (pm *ProcessManager) StartProcess(taskID, command string, logOutput bool) error {
+	return pm.StartProcessWithLauncher(taskID, command, logOutput, false)
+}
+
+// StartProcessWithLauncher 启动进程（带启动器标记）
+func (pm *ProcessManager) StartProcessWithLauncher(taskID, command string, logOutput bool, isLauncher bool) error {
+	return pm.StartProcessWithLauncherAndChildren(taskID, command, logOutput, isLauncher, nil)
+}
+
+// StartProcessWithLauncherAndChildren 启动进程（带启动器标记和子进程名）
+func (pm *ProcessManager) StartProcessWithLauncherAndChildren(taskID, command string, logOutput bool, isLauncher bool, childProcessNames []string) error {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
@@ -41,7 +51,7 @@ func (pm *ProcessManager) StartProcess(taskID, command string, logOutput bool) e
 	}
 
 	// 创建新的进程执行器
-	executor, err := NewProcessExecutor(command, logOutput, pm.logDir, taskID, pm.pidManager)
+	executor, err := NewProcessExecutorWithLauncherAndChildren(command, logOutput, pm.logDir, taskID, pm.pidManager, isLauncher, childProcessNames)
 	if err != nil {
 		return fmt.Errorf("创建进程执行器失败: %v", err)
 	}

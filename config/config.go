@@ -15,6 +15,7 @@ type TaskConfig struct {
 	RunTime        string   `yaml:"run_time"`        // 运行时长，使用Go时间格式，可为空
 	LogNeed        bool     `yaml:"log_need"`        // 是否记录日志
 	ChildProcesses []string `yaml:"child_processes"` // 可能生成的子进程名列表（可选）
+	IsLauncher     bool     `yaml:"is_launcher"`     // 是否为启动器进程（启动后立即退出，生成子进程）
 }
 
 // Config 应用程序配置
@@ -92,6 +93,11 @@ func (tc *TaskConfig) HasEndTime() bool {
 // HasRunTime 检查是否设置了运行时长
 func (tc *TaskConfig) HasRunTime() bool {
 	return tc.RunTime != ""
+}
+
+// IsLauncherProcess 检查是否为启动器进程
+func (tc *TaskConfig) IsLauncherProcess() bool {
+	return tc.IsLauncher
 }
 
 // ValidateCron 验证并返回Cron表达式的用户友好描述

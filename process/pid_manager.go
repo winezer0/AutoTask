@@ -22,22 +22,7 @@ type ProcessInfo struct {
 	CommandLine   string    `json:"command_line"`
 	StartTime     time.Time `json:"start_time"`
 	IsMainProcess bool      `json:"is_main_process"`
-}
-
-// ChildProcessPattern 子进程模式配置
-type ChildProcessPattern struct {
-	ParentPattern    string   `json:"parent_pattern"`    // 父进程名模式
-	ChildPatterns    []string `json:"child_patterns"`    // 子进程名模式列表
-	Description      string   `json:"description"`       // 描述
-	MonitoringTime   int      `json:"monitoring_time"`   // 监控时间（秒）
-	MonitoringRounds int      `json:"monitoring_rounds"` // 监控轮次
-}
-
-// TaskInfo 任务信息
-type TaskInfo struct {
-	Processes         []*ProcessInfo `json:"processes"`
-	ChildMonitoring   bool           `json:"child_monitoring"`   // 是否正在进行子进程监控
-	MonitoringStarted time.Time      `json:"monitoring_started"` // 监控开始时间
+	IsLauncher    bool      `json:"is_launcher"` // 是否为启动器进程
 }
 
 // PIDManager 进程ID管理器
@@ -46,6 +31,8 @@ type PIDManager struct {
 	processes       map[string][]*ProcessInfo // taskID -> ProcessInfo列表（支持多个进程）
 	childMonitoring map[string]bool           // taskID -> 是否正在进行子进程监控
 	orphanProcesses map[string][]int          // taskID -> 孤儿进程PID列表
+	finder          *ProcessFinder            // 进程查找器
+	killer          *ProcessKiller            // 进程杀死器
 }
 
 // NewPIDManager 创建新的PID管理器
@@ -54,6 +41,8 @@ func NewPIDManager() *PIDManager {
 		processes:       make(map[string][]*ProcessInfo),
 		childMonitoring: make(map[string]bool),
 		orphanProcesses: make(map[string][]int),
+		finder:          NewProcessFinder(),
+		killer:          NewProcessKiller(),
 	}
 }
 
@@ -101,23 +90,121 @@ func (pm *PIDManager) ClearOrphanProcesses(taskID string) {
 	logging.Debugf("清理孤儿进程记录: 任务=%s", taskID)
 }
 
+// GetProcessStatistics 获取进程统计信息（区分主进程、直接子进程、间接子进程）
+func (pm *PIDManager) GetProcessStatistics() map[string]interface{} {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	stats := map[string]interface{}{
+		"main_processes":    0,
+		"direct_children":   0,
+		"indirect_children": 0,
+		"total_processes":   0,
+		"alive_main":        0,
+		"alive_direct":      0,
+		"alive_indirect":    0,
+		"dead_main":         0,
+		"dead_direct":       0,
+		"dead_indirect":     0,
+		"tasks":             make(map[string]map[string]interface{}),
+	}
+
+	tasks := stats["tasks"].(map[string]map[string]interface{})
+
+	for taskID, processes := range pm.processes {
+		taskStats := map[string]interface{}{
+			"main_processes":    0,
+			"direct_children":   0,
+			"indirect_children": 0,
+			"alive_main":        0,
+			"alive_direct":      0,
+			"alive_indirect":    0,
+			"dead_main":         0,
+			"dead_direct":       0,
+			"dead_indirect":     0,
+		}
+
+		for _, proc := range processes {
+			isAlive := pm.IsProcessRunning(proc.PID)
+
+			if proc.IsMainProcess {
+				stats["main_processes"] = stats["main_processes"].(int) + 1
+				taskStats["main_processes"] = taskStats["main_processes"].(int) + 1
+				if isAlive {
+					stats["alive_main"] = stats["alive_main"].(int) + 1
+					taskStats["alive_main"] = taskStats["alive_main"].(int) + 1
+				} else {
+					stats["dead_main"] = stats["dead_main"].(int) + 1
+					taskStats["dead_main"] = taskStats["dead_main"].(int) + 1
+				}
+			} else {
+				// 判断是直接子进程还是间接子进程
+				isDirect := pm.IsDirectChildProcess(proc, processes)
+
+				if isDirect {
+					stats["direct_children"] = stats["direct_children"].(int) + 1
+					taskStats["direct_children"] = taskStats["direct_children"].(int) + 1
+					if isAlive {
+						stats["alive_direct"] = stats["alive_direct"].(int) + 1
+						taskStats["alive_direct"] = taskStats["alive_direct"].(int) + 1
+					} else {
+						stats["dead_direct"] = stats["dead_direct"].(int) + 1
+						taskStats["dead_direct"] = taskStats["dead_direct"].(int) + 1
+					}
+				} else {
+					stats["indirect_children"] = stats["indirect_children"].(int) + 1
+					taskStats["indirect_children"] = taskStats["indirect_children"].(int) + 1
+					if isAlive {
+						stats["alive_indirect"] = stats["alive_indirect"].(int) + 1
+						taskStats["alive_indirect"] = taskStats["alive_indirect"].(int) + 1
+					} else {
+						stats["dead_indirect"] = stats["dead_indirect"].(int) + 1
+						taskStats["dead_indirect"] = taskStats["dead_indirect"].(int) + 1
+					}
+				}
+			}
+		}
+
+		tasks[taskID] = taskStats
+	}
+
+	stats["total_processes"] = stats["main_processes"].(int) + stats["direct_children"].(int) + stats["indirect_children"].(int)
+
+	return stats
+}
+
 // RecordPID 记录主进程PID
 func (pm *PIDManager) RecordPID(taskID string, pid int) {
+	pm.RecordPIDWithConfig(taskID, pid, false) // 默认不是启动器
+}
+
+// RecordPIDWithConfig 记录主进程PID（带配置信息）
+func (pm *PIDManager) RecordPIDWithConfig(taskID string, pid int, isLauncherFromConfig bool) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
-	processName := pm.getProcessName(pid)
+	processName := pm.finder.GetProcessName(pid)
+
+	// 完全依赖配置中的启动器标记，不进行自动识别
+	isLauncher := isLauncherFromConfig
+
 	processInfo := &ProcessInfo{
 		PID:           pid,
 		ProcessName:   processName,
-		CommandLine:   pm.getProcessCommandLine(pid),
+		CommandLine:   pm.finder.GetProcessCommandLine(pid),
 		StartTime:     time.Now(),
 		IsMainProcess: true,
+		IsLauncher:    isLauncher,
 	}
 
 	pm.processes[taskID] = []*ProcessInfo{processInfo}
 	pm.childMonitoring[taskID] = true // 标记正在进行子进程监控
-	logging.Debugf("记录主进程PID: 任务=%s, PID=%d, 进程名=%s", taskID, pid, processInfo.ProcessName)
+
+	if isLauncher {
+		logging.Infof("记录启动器进程: 任务=%s, PID=%d, 进程名=%s (用户配置)", taskID, pid, processInfo.ProcessName)
+	} else {
+		logging.Infof("记录普通进程: 任务=%s, PID=%d, 进程名=%s", taskID, pid, processInfo.ProcessName)
+	}
 
 	// 启动子进程监控，传递进程名
 	go pm.monitorChildProcesses(taskID, pid, processName)
@@ -168,63 +255,6 @@ func (pm *PIDManager) GetAllProcesses(taskID string) []*ProcessInfo {
 }
 
 // getProcessName 获取进程名称（修复版本）
-func (pm *PIDManager) getProcessName(pid int) string {
-	if runtime.GOOS == "windows" {
-		// 方法1: 使用tasklist命令
-		cmd := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH")
-		if output, err := cmd.Output(); err == nil {
-			outputStr := strings.TrimSpace(string(output))
-			logging.Debugf("tasklist输出 (PID=%d): %s", pid, outputStr)
-
-			if outputStr != "" && strings.Contains(outputStr, ",") {
-				lines := strings.Split(outputStr, "\n")
-				for _, line := range lines {
-					line = strings.TrimSpace(line)
-					if line != "" && strings.Contains(line, ",") {
-						parts := strings.Split(line, ",")
-						if len(parts) > 0 {
-							processName := strings.Trim(parts[0], "\"")
-							logging.Debugf("解析进程名 (PID=%d): %s", pid, processName)
-							return processName
-						}
-					}
-				}
-			}
-		} else {
-			logging.Debugf("tasklist命令失败 (PID=%d): %v", pid, err)
-		}
-
-		// 方法2: 如果tasklist失败，尝试使用wmic
-		cmd = exec.Command("wmic", "process", "where", fmt.Sprintf("ProcessId=%d", pid), "get", "Name", "/format:value")
-		if output, err := cmd.Output(); err == nil {
-			lines := strings.Split(string(output), "\n")
-			for _, line := range lines {
-				if strings.HasPrefix(line, "Name=") {
-					processName := strings.TrimPrefix(line, "Name=")
-					processName = strings.TrimSpace(processName)
-					if processName != "" {
-						logging.Debugf("wmic获取进程名 (PID=%d): %s", pid, processName)
-						return processName
-					}
-				}
-			}
-		}
-	} else {
-		cmd := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=")
-		if output, err := cmd.Output(); err == nil {
-			return strings.TrimSpace(string(output))
-		}
-	}
-
-	logging.Debugf("无法获取进程名 (PID=%d)", pid)
-	return "unknown"
-}
-
-// getProcessCommandLine 获取进程命令行（简化版本）
-func (pm *PIDManager) getProcessCommandLine(pid int) string {
-	// 为了避免卡住，暂时返回简单信息
-	return fmt.Sprintf("PID:%d", pid)
-}
 
 // monitorChildProcesses 监控子进程（简化版本，只通过进程关系查找）
 func (pm *PIDManager) monitorChildProcesses(taskID string, parentPID int, parentProcessName string) {
@@ -240,18 +270,18 @@ func (pm *PIDManager) monitorChildProcesses(taskID string, parentPID int, parent
 
 	for i := 0; i < monitoringRounds; i++ {
 		// 只通过进程关系查找直接子进程和孙子进程
-		directChildren := pm.findChildProcesses(parentPID)
+		directChildren := pm.finder.FindChildProcesses(parentPID)
 
 		// 查找孙子进程（只查找一层）
 		var grandChildren []int
 		for _, childPID := range directChildren {
-			grandChildPIDs := pm.findChildProcesses(childPID)
+			grandChildPIDs := pm.finder.FindChildProcesses(childPID)
 			grandChildren = append(grandChildren, grandChildPIDs...)
 		}
 
 		// 合并所有子进程
 		allChildren := append(directChildren, grandChildren...)
-		allChildren = pm.removeDuplicatePIDs(allChildren)
+		allChildren = pm.finder.RemoveDuplicatePIDs(allChildren)
 
 		logging.Debugf("监控轮次%d: 父进程名=%s, 直接子进程=%v, 孙子进程=%v, 总子进程=%v",
 			i+1, parentProcessName, directChildren, grandChildren, allChildren)
@@ -272,8 +302,8 @@ func (pm *PIDManager) monitorChildProcesses(taskID string, parentPID int, parent
 						childInfo := &ProcessInfo{
 							PID:           childPID,
 							ParentPID:     parentPID,
-							ProcessName:   pm.getProcessName(childPID),
-							CommandLine:   pm.getProcessCommandLine(childPID),
+							ProcessName:   pm.finder.GetProcessName(childPID),
+							CommandLine:   pm.finder.GetProcessCommandLine(childPID),
 							StartTime:     time.Now(),
 							IsMainProcess: false,
 						}
@@ -317,42 +347,6 @@ func (pm *PIDManager) monitorChildProcesses(taskID string, parentPID int, parent
 	pm.mu.Unlock()
 }
 
-// findChildProcesses 查找子进程
-func (pm *PIDManager) findChildProcesses(parentPID int) []int {
-	var childPIDs []int
-
-	if runtime.GOOS == "windows" {
-		// Windows: 使用wmic查找子进程
-		cmd := exec.Command("wmic", "process", "where", fmt.Sprintf("ParentProcessId=%d", parentPID), "get", "ProcessId", "/format:value")
-		if output, err := cmd.Output(); err == nil {
-			lines := strings.Split(string(output), "\n")
-			for _, line := range lines {
-				if strings.HasPrefix(line, "ProcessId=") {
-					pidStr := strings.TrimPrefix(line, "ProcessId=")
-					pidStr = strings.TrimSpace(pidStr)
-					if pid, err := strconv.Atoi(pidStr); err == nil && pid > 0 {
-						childPIDs = append(childPIDs, pid)
-					}
-				}
-			}
-		}
-	} else {
-		// Unix/Linux: 使用ps查找子进程
-		cmd := exec.Command("ps", "--ppid", strconv.Itoa(parentPID), "-o", "pid=")
-		if output, err := cmd.Output(); err == nil {
-			lines := strings.Split(string(output), "\n")
-			for _, line := range lines {
-				line = strings.TrimSpace(line)
-				if pid, err := strconv.Atoi(line); err == nil && pid > 0 {
-					childPIDs = append(childPIDs, pid)
-				}
-			}
-		}
-	}
-
-	return childPIDs
-}
-
 // getSystemProcessSnapshot 获取系统进程快照
 func (pm *PIDManager) getSystemProcessSnapshot() map[int]string {
 	snapshot := make(map[int]string)
@@ -392,63 +386,12 @@ func (pm *PIDManager) getSystemProcessSnapshot() map[int]string {
 	return snapshot
 }
 
-// findNewProcessesByPattern 通用的新进程查找方法
-func (pm *PIDManager) findNewProcessesByPattern(initialSnapshot map[int]string, patterns []string, taskName string) []int {
-	var newPIDs []int
-
-	// 获取当前进程快照
-	currentSnapshot := pm.getSystemProcessSnapshot()
-
-	logging.Debugf("查找新进程: 任务=%s, 模式=%v, 初始快照有%d个进程，当前快照有%d个进程",
-		taskName, patterns, len(initialSnapshot), len(currentSnapshot))
-
-	// 查找新出现的匹配进程
-	for pid, processName := range currentSnapshot {
-		lowerProcessName := strings.ToLower(processName)
-
-		// 检查是否匹配任何模式
-		for _, pattern := range patterns {
-			if strings.Contains(lowerProcessName, strings.ToLower(pattern)) {
-				// 检查这个进程是否是新出现的（不在初始快照中）
-				if _, existed := initialSnapshot[pid]; !existed {
-					newPIDs = append(newPIDs, pid)
-					logging.Infof("发现新的%s进程: PID=%d, 任务=%s", processName, pid, taskName)
-				} else {
-					logging.Debugf("%s进程已存在: PID=%d", processName, pid)
-				}
-				break // 匹配到一个模式就够了
-			}
-		}
-	}
-
-	// 如果没有找到新进程，列出所有匹配的进程用于调试
-	if len(newPIDs) == 0 {
-		logging.Debugf("没有发现新的匹配进程，当前所有匹配进程:")
-		for pid, processName := range currentSnapshot {
-			lowerProcessName := strings.ToLower(processName)
-			for _, pattern := range patterns {
-				if strings.Contains(lowerProcessName, strings.ToLower(pattern)) {
-					logging.Debugf("  - PID=%d, 进程名=%s, 是否新进程=%v", pid, processName, initialSnapshot[pid] == "")
-					break
-				}
-			}
-		}
-	}
-
-	return newPIDs
-}
-
-// findCalculatorAppProcesses 查找CalculatorApp.exe进程（保留兼容性）
-func (pm *PIDManager) findCalculatorAppProcesses(initialSnapshot map[int]string) []int {
-	return pm.findNewProcessesByPattern(initialSnapshot, []string{"calculatorapp"}, "calc.exe")
-}
-
 // findAllDescendantProcesses 递归查找所有后代进程（包括孤儿进程）
 func (pm *PIDManager) findAllDescendantProcesses(originalParentPID int, processName string, initialSnapshot map[int]string) []int {
 	var allDescendants []int
 
 	// 方法1: 查找直接子进程
-	directChildren := pm.findChildProcesses(originalParentPID)
+	directChildren := pm.finder.FindChildProcesses(originalParentPID)
 	allDescendants = append(allDescendants, directChildren...)
 
 	// 方法2: 递归查找子进程的子进程
@@ -565,7 +508,7 @@ func (pm *PIDManager) recursiveKillChildren(parentPID int) int {
 	killedCount := 0
 
 	// 查找直接子进程
-	childPIDs := pm.findChildProcesses(parentPID)
+	childPIDs := pm.finder.FindChildProcesses(parentPID)
 
 	for _, childPID := range childPIDs {
 		if pm.IsProcessRunning(childPID) {
@@ -574,7 +517,7 @@ func (pm *PIDManager) recursiveKillChildren(parentPID int) int {
 			killedCount += grandChildrenKilled
 
 			// 杀死子进程本身
-			processName := pm.getProcessName(childPID)
+			processName := pm.finder.GetProcessName(childPID)
 			logging.Infof("递归杀死子进程: PID=%d, 进程名=%s", childPID, processName)
 
 			if err := pm.ForceKillPID("recursive", childPID); err != nil {
@@ -595,91 +538,6 @@ func (pm *PIDManager) IsChildMonitoring(taskID string) bool {
 
 	isMonitoring, exists := pm.childMonitoring[taskID]
 	return exists && isMonitoring
-}
-
-// GetProcessStatistics 获取进程统计信息（区分主进程、直接子进程、间接子进程）
-func (pm *PIDManager) GetProcessStatistics() map[string]interface{} {
-	pm.mu.RLock()
-	defer pm.mu.RUnlock()
-
-	stats := map[string]interface{}{
-		"main_processes":    0,
-		"direct_children":   0,
-		"indirect_children": 0,
-		"total_processes":   0,
-		"alive_main":        0,
-		"alive_direct":      0,
-		"alive_indirect":    0,
-		"dead_main":         0,
-		"dead_direct":       0,
-		"dead_indirect":     0,
-		"tasks":             make(map[string]map[string]interface{}),
-	}
-
-	tasks := stats["tasks"].(map[string]map[string]interface{})
-
-	for taskID, processes := range pm.processes {
-		taskStats := map[string]interface{}{
-			"main_processes":    0,
-			"direct_children":   0,
-			"indirect_children": 0,
-			"alive_main":        0,
-			"alive_direct":      0,
-			"alive_indirect":    0,
-			"dead_main":         0,
-			"dead_direct":       0,
-			"dead_indirect":     0,
-		}
-
-		for _, proc := range processes {
-			isAlive := pm.IsProcessRunning(proc.PID)
-
-			if proc.IsMainProcess {
-				stats["main_processes"] = stats["main_processes"].(int) + 1
-				taskStats["main_processes"] = taskStats["main_processes"].(int) + 1
-				if isAlive {
-					stats["alive_main"] = stats["alive_main"].(int) + 1
-					taskStats["alive_main"] = taskStats["alive_main"].(int) + 1
-				} else {
-					stats["dead_main"] = stats["dead_main"].(int) + 1
-					taskStats["dead_main"] = taskStats["dead_main"].(int) + 1
-				}
-			} else {
-				// 判断是直接子进程还是间接子进程
-				// 这里简化处理：如果进程名包含calc相关的，认为是直接相关的
-				// 更复杂的逻辑可以根据父进程关系判断
-				isDirect := pm.IsDirectChildProcess(proc, processes)
-
-				if isDirect {
-					stats["direct_children"] = stats["direct_children"].(int) + 1
-					taskStats["direct_children"] = taskStats["direct_children"].(int) + 1
-					if isAlive {
-						stats["alive_direct"] = stats["alive_direct"].(int) + 1
-						taskStats["alive_direct"] = taskStats["alive_direct"].(int) + 1
-					} else {
-						stats["dead_direct"] = stats["dead_direct"].(int) + 1
-						taskStats["dead_direct"] = taskStats["dead_direct"].(int) + 1
-					}
-				} else {
-					stats["indirect_children"] = stats["indirect_children"].(int) + 1
-					taskStats["indirect_children"] = taskStats["indirect_children"].(int) + 1
-					if isAlive {
-						stats["alive_indirect"] = stats["alive_indirect"].(int) + 1
-						taskStats["alive_indirect"] = taskStats["alive_indirect"].(int) + 1
-					} else {
-						stats["dead_indirect"] = stats["dead_indirect"].(int) + 1
-						taskStats["dead_indirect"] = taskStats["dead_indirect"].(int) + 1
-					}
-				}
-			}
-		}
-
-		tasks[taskID] = taskStats
-	}
-
-	stats["total_processes"] = stats["main_processes"].(int) + stats["direct_children"].(int) + stats["indirect_children"].(int)
-
-	return stats
 }
 
 // IsDirectChildProcess 判断是否为直接子进程（简化版本）
@@ -718,139 +576,57 @@ func (pm *PIDManager) removeDuplicatePIDs(pids []int) []int {
 
 // IsProcessRunning 检查进程是否还在运行
 func (pm *PIDManager) IsProcessRunning(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-
-	if runtime.GOOS == "windows" {
-		return pm.isProcessRunningWindows(pid)
-	} else {
-		return pm.isProcessRunningUnix(pid)
-	}
-}
-
-// isProcessRunningWindows Windows平台检查进程是否运行
-func (pm *PIDManager) isProcessRunningWindows(pid int) bool {
-	// 使用tasklist命令检查进程
-	cmd := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV")
-	output, err := cmd.Output()
-	if err != nil {
-		logging.Debugf("检查进程失败: PID=%d, 错误=%v", pid, err)
-		return false
-	}
-
-	// 如果输出包含PID，说明进程还在运行
-	outputStr := string(output)
-	return strings.Contains(outputStr, strconv.Itoa(pid))
-}
-
-// isProcessRunningUnix Unix/Linux平台检查进程是否运行
-func (pm *PIDManager) isProcessRunningUnix(pid int) bool {
-	// 发送信号0检查进程是否存在
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-
-	err = process.Signal(syscall.Signal(0))
-	return err == nil
+	return pm.killer.IsProcessRunning(pid)
 }
 
 // ForceKillPID 强制杀死指定PID的进程
 func (pm *PIDManager) ForceKillPID(taskID string, pid int) error {
-	if pid <= 0 {
-		return fmt.Errorf("无效的PID: %d", pid)
-	}
-
 	logging.Warnf("强制杀死进程: 任务=%s, PID=%d", taskID, pid)
 
 	// 先检查进程是否还在运行
-	if !pm.IsProcessRunning(pid) {
+	if !pm.killer.IsProcessRunning(pid) {
 		logging.Infof("进程已经不存在: PID=%d", pid)
 		pm.RemovePID(taskID)
 		return nil
 	}
 
-	var err error
-	if runtime.GOOS == "windows" {
-		err = pm.forceKillWindows(pid)
+	// 查找进程信息，判断是否为启动器进程
+	isLauncher := pm.isProcessLauncherInRecords(taskID, pid)
+
+	if isLauncher {
+		// 对于启动器进程，使用无验证的杀死方法
+		logging.Debugf("使用启动器进程杀死方法: PID=%d", pid)
+		if err := pm.killer.ForceKillPIDWithoutVerification(pid); err != nil {
+			return err
+		}
 	} else {
-		err = pm.forceKillUnix(pid)
+		// 对于长期运行进程，使用标准的杀死方法
+		logging.Debugf("使用标准进程杀死方法: PID=%d", pid)
+		if err := pm.killer.ForceKillPID(pid); err != nil {
+			return err
+		}
 	}
 
-	if err != nil {
-		return fmt.Errorf("强制杀死进程失败: PID=%d, 错误=%v", pid, err)
-	}
-
-	// 验证进程是否真的被杀死了
-	return pm.VerifyProcessKilled(taskID, pid)
+	// 移除PID记录
+	pm.RemovePID(taskID)
+	return nil
 }
 
-// VerifyProcessKilled 验证进程是否真的被杀死了
-func (pm *PIDManager) VerifyProcessKilled(taskID string, pid int) error {
-	maxRetries := 10
-	retryInterval := 200 * time.Millisecond
+// isProcessLauncherInRecords 检查记录中的进程是否为启动器
+func (pm *PIDManager) isProcessLauncherInRecords(taskID string, pid int) bool {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
 
-	logging.Debugf("开始验证进程是否被杀死: 任务=%s, PID=%d", taskID, pid)
-
-	for i := 0; i < maxRetries; i++ {
-		time.Sleep(retryInterval)
-
-		if !pm.IsProcessRunning(pid) {
-			pm.RemovePID(taskID)
-			logging.Infof("验证成功: 进程已被杀死, PID=%d, 耗时=%dms", pid, int((time.Duration(i+1) * retryInterval).Milliseconds()))
-			return nil
-		}
-
-		logging.Debugf("验证第%d次: 进程仍在运行, PID=%d", i+1, pid)
-
-		// 如果前几次验证失败，尝试更强力的终止方法
-		if i == 3 || i == 6 {
-			logging.Warnf("进程顽固存在，尝试更强力的终止方法: PID=%d", pid)
-			if runtime.GOOS == "windows" {
-				pm.forceKillWindowsAggressive(pid)
-			} else {
-				pm.forceKillUnixAggressive(pid)
+	if processes, exists := pm.processes[taskID]; exists {
+		for _, proc := range processes {
+			if proc.PID == pid {
+				return proc.IsLauncher
 			}
 		}
 	}
 
-	// 最终验证失败
-	logging.Errorf("验证失败: 进程无法被杀死, 任务=%s, PID=%d", taskID, pid)
-
-	// 记录进程信息用于调试
-	pm.logProcessInfo(pid)
-
-	return fmt.Errorf("进程验证失败: PID=%d 在%d次尝试后仍然存在", pid, maxRetries)
-}
-
-// forceKillWindows Windows平台强制杀死进程
-func (pm *PIDManager) forceKillWindows(pid int) error {
-	// 方法1: 使用taskkill /F强制终止
-	cmd := exec.Command("taskkill", "/F", "/PID", strconv.Itoa(pid))
-	err := cmd.Run()
-	if err == nil {
-		return nil
-	}
-
-	logging.Debugf("taskkill失败: PID=%d, 错误=%v", pid, err)
-
-	// 方法2: 使用wmic终止进程
-	cmd = exec.Command("wmic", "process", "where", fmt.Sprintf("ProcessId=%d", pid), "delete")
-	err = cmd.Run()
-	if err == nil {
-		return nil
-	}
-
-	logging.Debugf("wmic失败: PID=%d, 错误=%v", pid, err)
-
-	// 方法3: 使用Go标准方法
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return err
-	}
-
-	return process.Kill()
+	// 如果在记录中找不到，默认不是启动器进程
+	return false
 }
 
 // forceKillUnix Unix/Linux平台强制杀死进程

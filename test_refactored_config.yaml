@@ -1,0 +1,8 @@
+tasks:
+  - taskname: "Test Refactored Calc"
+    run_cmd: "C:\\Windows\\System32\\calc.exe"
+    start_time: "*/10 * * * * *"  # 每10秒执行一次
+    end_time: ""
+    run_time: "3s"  # 运行3秒
+    log_need: true
+    child_processes: ["calculatorapp", "calculator"]  # 指定可能的子进程名
